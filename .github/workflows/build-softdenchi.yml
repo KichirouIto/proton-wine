@@ -71,7 +71,15 @@ jobs:
 
       - name: Resolve the package version
         run: |
-          echo "PROTON_VERSION=11.0-3-softdenchi" >> "$GITHUB_ENV"
+          # GameNative & Winlator CMOD/WinHub WineInfo.fromIdentifier() enforce a strict
+          # numeric-only regex on "<type>-<versionName>":
+          #   ^(wine|proton)-([0-9\.]+)(?:-([0-9\.]+))?-(x86|x86_64|arm64ec)$
+          # Alphabetic tags like "-softdenchi" in versionName cause silent fallback to
+          # MAIN_WINE_VERSION (path=null / missing /opt dir), breaking container launch.
+          # Use a numeric version (11.0-3.1) in profile.json so it passes the regex and
+          # coexists with stock 11.0-3, while keeping "-softdenchi" in archive filenames.
+          echo "PROFILE_VERSION=11.0-3.1" >> "$GITHUB_ENV"
+          echo "FILE_VERSION=11.0-3-softdenchi" >> "$GITHUB_ENV"
 
       - name: Set up build environment
         run: |
@@ -258,9 +266,9 @@ jobs:
           cat > "$GITHUB_WORKSPACE/profile.json" << EOF
           {
             "type": "Proton",
-            "versionName": "${PROTON_VERSION}-${ARCH_NAME}",
+            "versionName": "${PROFILE_VERSION}-${ARCH_NAME}",
             "versionCode": 1,
-            "description": "Proton ${PROTON_VERSION} ${ARCH_NAME} (bionic) — SoftDenchi fixes (crypt32/imagehlp/msi) + stock Valve + runtime ntsync + fsync + Android fixes. SDK 28 + 16KB pages.",
+            "description": "Proton 11.0-3 (SoftDenchi) ${ARCH_NAME} (bionic) — SoftDenchi fixes (crypt32/imagehlp/msi) + stock Valve + runtime ntsync + fsync + Android fixes. SDK 28 + 16KB pages.",
             "files": [],
             "wine": {
               "binPath": "bin",
@@ -274,9 +282,9 @@ jobs:
           cat > "$GITHUB_WORKSPACE/profile-wine.json" << EOF
           {
             "type": "Wine",
-            "versionName": "${PROTON_VERSION}-${ARCH_NAME}",
+            "versionName": "${PROFILE_VERSION}-${ARCH_NAME}",
             "versionCode": 0,
-            "description": "Proton ${PROTON_VERSION} ${ARCH_NAME} (bionic) — SoftDenchi fixes (crypt32/imagehlp/msi) + stock Valve + runtime ntsync + fsync + Android fixes. SDK 28 + 16KB pages.",
+            "description": "Proton 11.0-3 (SoftDenchi) ${ARCH_NAME} (bionic) — SoftDenchi fixes (crypt32/imagehlp/msi) + stock Valve + runtime ntsync + fsync + Android fixes. SDK 28 + 16KB pages.",
             "files": [],
             "wine": {
               "binPath": "bin",
@@ -300,8 +308,8 @@ jobs:
 
           cd "$OUTPUT_DIR"
 
-          PROTON_WCP="proton-${PROTON_VERSION}-${ARCH_NAME}.wcp"
-          WINE_WCP="proton-wine-${PROTON_VERSION}-${ARCH_NAME}.wcp.xz"
+          PROTON_WCP="proton-${FILE_VERSION}-${ARCH_NAME}.wcp"
+          WINE_WCP="proton-wine-${FILE_VERSION}-${ARCH_NAME}.wcp.xz"
           echo "PROTON_WCP=$PROTON_WCP" >> "$GITHUB_ENV"
           echo "WINE_WCP=$WINE_WCP" >> "$GITHUB_ENV"
 
@@ -318,6 +326,66 @@ jobs:
           mv "$WINE_WCP" "$GITHUB_WORKSPACE/"
 
           ls -lh "$GITHUB_WORKSPACE/$PROTON_WCP" "$GITHUB_WORKSPACE/$WINE_WCP"
+
+      - name: Verify WCP packages and profile.json
+        run: |
+          set -euo pipefail
+
+          check_wcp() {
+            local archive="$1"
+            local tar_flag="$2"
+            local expected_type="$3"
+
+            echo "=== Verifying $archive ==="
+            # 1. Verify top-level layout (no wrapper dir) and required entries
+            local entries
+            entries=$(tar "$tar_flag" -tf "$archive")
+            for req in profile.json prefixPack.txz bin/wine bin/wineserver; do
+              if ! printf '%s\n' "$entries" | grep -qx "$req"; then
+                echo "ERROR: missing required top-level entry '$req' in $archive" >&2
+                exit 1
+              fi
+            done
+
+            # 2. Verify wineserver executable bit and wine symlink
+            local bin_listing
+            bin_listing=$(tar "$tar_flag" -tvf "$archive" bin/wine bin/wineserver)
+            echo "$bin_listing"
+            if ! printf '%s\n' "$bin_listing" | grep -qE '^-rwx.*bin/wineserver$'; then
+              echo "ERROR: bin/wineserver is not executable in $archive" >&2
+              exit 1
+            fi
+
+            # 3. Verify profile.json schema and WineInfo regex compatibility
+            local profile_json
+            profile_json=$(tar "$tar_flag" -xOf "$archive" profile.json)
+            echo "$profile_json"
+            python3 - "$profile_json" "$expected_type" "$ARCH_NAME" << 'PYEOF'
+          import json, re, sys
+
+          profile = json.loads(sys.argv[1])
+          expected_type, arch = sys.argv[2], sys.argv[3]
+
+          assert profile["type"] == expected_type, f"type mismatch: {profile['type']} != {expected_type}"
+          ver_name = profile["versionName"]
+          ver_code = profile["versionCode"]
+          assert isinstance(ver_code, int) and 0 <= ver_code <= 9, f"versionCode must be single digit (0-9), got {ver_code}"
+          assert profile["wine"] == {"binPath": "bin", "libPath": "lib", "prefixPack": "prefixPack.txz"}, f"unexpected wine paths: {profile['wine']}"
+
+          # Exact regexes from GameNative & Winlator CMOD/WinHub WineInfo.java
+          ident = f"{profile['type'].lower()}-{ver_name}"
+          gn_re = re.compile(r"^(wine|proton|Proton)\-([0-9\.]+)(?:\-([0-9\.]+))?\-(x86|x86_64|arm64ec)(?:\-([0-9]+))?$")
+          cmod_re = re.compile(r"^(wine|proton)\-([0-9\.]+)\-?([0-9\.]+)?\-(x86|x86_64|arm64ec)$")
+          assert gn_re.match(ident), f"GameNative WineInfo regex rejected: {ident}"
+          assert cmod_re.match(ident), f"Winlator CMOD/WinHub WineInfo regex rejected: {ident}"
+          assert ver_name.endswith(f"-{arch}"), f"versionName does not end with -{arch}: {ver_name}"
+          print(f"OK: {ident} (versionCode={ver_code}) passed both GameNative and Winlator CMOD checks.")
+          PYEOF
+          }
+
+          check_wcp "$GITHUB_WORKSPACE/$PROTON_WCP" --zstd "Proton"
+          check_wcp "$GITHUB_WORKSPACE/$WINE_WCP" -J "Wine"
+
 
       - name: Upload Proton build artifact for ${{ matrix.arch }}
         uses: actions/upload-artifact@v4
