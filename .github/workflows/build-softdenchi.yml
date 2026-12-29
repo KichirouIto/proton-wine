@@ -1,0 +1,388 @@
+# Build Proton Wine 11.0-3 with SoftDenchi fixes for Android (bionic).
+#
+# Outputs both GameNative (.wcp, Proton Type, zstd) and WinHub / Winlator CMOD
+# (.wcp.xz, Wine Type, xz) packages with the `-softdenchi` version suffix.
+name: Build Proton Wine (SoftDenchi)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Target architecture to build"
+        required: true
+        default: "arm64ec"
+        type: choice
+        options:
+          - arm64ec
+          - x86_64
+          - both
+      create_draft_release:
+        description: "Create a Draft Release with the built .wcp / .wcp.xz packages"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Resolve build architecture matrix
+        id: set-matrix
+        run: |
+          case "${{ inputs.arch }}" in
+            arm64ec)
+              echo 'matrix=["aarch64"]' >> "$GITHUB_OUTPUT"
+              ;;
+            x86_64)
+              echo 'matrix=["x86_64"]' >> "$GITHUB_OUTPUT"
+              ;;
+            both)
+              echo 'matrix=["aarch64","x86_64"]' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unsupported arch input: ${{ inputs.arch }}" >&2
+              exit 1
+              ;;
+          esac
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        arch: ${{ fromJson(needs.prepare.outputs.matrix) }}
+      fail-fast: false
+
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /usr/local/share/boost
+          sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve the package version
+        run: |
+          echo "PROTON_VERSION=11.0-3-softdenchi" >> "$GITHUB_ENV"
+
+      - name: Set up build environment
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            git \
+            wget \
+            curl \
+            unzip \
+            flex \
+            bison \
+            gettext \
+            autoconf \
+            automake \
+            libtool \
+            pkg-config \
+            ccache \
+            zstd \
+            mingw-w64 \
+            gcc-multilib \
+            g++-multilib \
+            libfreetype6-dev \
+            libfreetype6-dev:i386 \
+            libpng-dev \
+            libpng-dev:i386 \
+            zlib1g-dev \
+            zlib1g-dev:i386
+
+      - name: Download and extract termuxfs for ${{ matrix.arch }}
+        run: |
+          mkdir -p "$HOME/termuxfs/${{ matrix.arch }}"
+          cd "$HOME/termuxfs/${{ matrix.arch }}"
+          wget https://github.com/GameNative/termux-on-gha/releases/download/build-20260218/termuxfs-${{ matrix.arch }}.tar
+          tar -xf termuxfs-${{ matrix.arch }}.tar
+          ls -la "$HOME/termuxfs/${{ matrix.arch }}/"
+
+      - name: Cache Android NDK
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/Android/Sdk/ndk/27.3.13750724
+          key: android-ndk-r27d
+
+      - name: Set up Android NDK
+        if: steps.cache-ndk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/Android/Sdk/ndk"
+          cd "$HOME/Android/Sdk/ndk"
+          wget https://dl.google.com/android/repository/android-ndk-r27d-linux.zip
+          unzip -q android-ndk-r27d-linux.zip
+          mv android-ndk-r27d 27.3.13750724
+
+      - name: Cache LLVM MinGW toolchain
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains/llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64
+          key: bylaws-llvm-mingw-20250920
+
+      - name: Set up LLVM MinGW toolchain
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/toolchains"
+          cd "$HOME/toolchains"
+          wget https://github.com/bylaws/llvm-mingw/releases/download/20250920/llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64.tar.xz
+          tar -xf llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64.tar.xz
+
+      - name: Check out ntsync-android (userspace ntsync)
+        uses: actions/checkout@v4
+        with:
+          repository: GameNative/ntsync-android
+          ref: v0.2.0
+          path: ntsync-android
+
+      - name: Set up Rust for ntsync-android
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+
+      - name: Cache ccache (${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-p11-softdenchi-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: |
+            ccache-p11-softdenchi-${{ matrix.arch }}-
+            ccache-p11-${{ matrix.arch }}-
+
+      - name: Run autogen.sh for ${{ matrix.arch }}
+        run: bash autogen.sh
+
+      - name: Cache wine-tools
+        id: cache-wine-tools
+        uses: actions/cache@v4
+        with:
+          path: wine-tools
+          key: wine-tools-${{ hashFiles('configure.ac', 'configure', 'tools/**', 'android/patches/tools/**', 'build-scripts/build-step0.sh') }}
+
+      - name: Build wine-tools (step 0)
+        if: steps.cache-wine-tools.outputs.cache-hit != 'true'
+        run: |
+          bash build-scripts/build-step0.sh
+
+      - name: Build sysvshm library for ${{ matrix.arch }}
+        if: matrix.arch == 'aarch64'
+        run: |
+          bash build-scripts/build-step-arm64ec.sh --build-sysvshm
+
+      - name: Cache FFmpeg for ${{ matrix.arch }}
+        if: matrix.arch == 'aarch64'
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg-7.1.1-aarch64
+          key: ffmpeg-7.1.1-aarch64-1
+
+      - name: Build FFmpeg for ${{ matrix.arch }}
+        if: matrix.arch == 'aarch64'
+        run: |
+          bash build-scripts/build-step-arm64ec.sh --build-ffmpeg
+
+      - name: Build ntsync-android library for ${{ matrix.arch }}
+        env:
+          NTSYNC_ANDROID_DIR: ${{ github.workspace }}/ntsync-android
+        run: |
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            bash build-scripts/build-step-x86_64.sh --build-ntsync-android
+          else
+            bash build-scripts/build-step-arm64ec.sh --build-ntsync-android
+          fi
+
+      - name: Configure build for ${{ matrix.arch }}
+        run: |
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            bash build-scripts/build-step-x86_64.sh --configure
+          else
+            bash build-scripts/build-step-arm64ec.sh --configure
+          fi
+
+      - name: Print the server protocol for ${{ matrix.arch }}
+        run: |
+          grep 'define SERVER_PROTOCOL_VERSION' include/wine/server_protocol.h
+          sha256sum server/protocol.def
+
+      - name: Build Proton for ${{ matrix.arch }}
+        run: |
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            bash build-scripts/build-step-x86_64.sh --build
+          else
+            bash build-scripts/build-step-arm64ec.sh --build
+          fi
+
+      - name: ccache stats (${{ matrix.arch }})
+        if: always()
+        run: ccache -s || true
+
+      - name: Install Proton for ${{ matrix.arch }}
+        run: |
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            bash build-scripts/build-step-x86_64.sh --install
+          else
+            bash build-scripts/build-step-arm64ec.sh --install
+          fi
+
+      - name: Download prefixPack.txz for ${{ matrix.arch }}
+        run: |
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            wget https://github.com/GameNative/bionic-prefix-files/raw/main/prefixPack-x86_64-11.txz -O "$GITHUB_WORKSPACE/prefixPack.txz"
+          else
+            wget https://github.com/GameNative/bionic-prefix-files/raw/main/prefixPack-arm64ec-11.txz -O "$GITHUB_WORKSPACE/prefixPack.txz"
+          fi
+
+      - name: Generate profile.json files
+        run: |
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            ARCH_NAME="x86_64"
+          else
+            ARCH_NAME="arm64ec"
+          fi
+          echo "ARCH_NAME=$ARCH_NAME" >> "$GITHUB_ENV"
+
+          # Generate Proton profile.json (GameNative)
+          cat > "$GITHUB_WORKSPACE/profile.json" << EOF
+          {
+            "type": "Proton",
+            "versionName": "${PROTON_VERSION}-${ARCH_NAME}",
+            "versionCode": 1,
+            "description": "Proton ${PROTON_VERSION} ${ARCH_NAME} (bionic) — SoftDenchi fixes (crypt32/imagehlp/msi) + stock Valve + runtime ntsync + fsync + Android fixes. SDK 28 + 16KB pages.",
+            "files": [],
+            "wine": {
+              "binPath": "bin",
+              "libPath": "lib",
+              "prefixPack": "prefixPack.txz"
+            }
+          }
+          EOF
+
+          # Generate Wine profile.json (WinHub / Winlator CMOD)
+          cat > "$GITHUB_WORKSPACE/profile-wine.json" << EOF
+          {
+            "type": "Wine",
+            "versionName": "${PROTON_VERSION}-${ARCH_NAME}",
+            "versionCode": 0,
+            "description": "Proton ${PROTON_VERSION} ${ARCH_NAME} (bionic) — SoftDenchi fixes (crypt32/imagehlp/msi) + stock Valve + runtime ntsync + fsync + Android fixes. SDK 28 + 16KB pages.",
+            "files": [],
+            "wine": {
+              "binPath": "bin",
+              "libPath": "lib",
+              "prefixPack": "prefixPack.txz"
+            }
+          }
+          EOF
+
+          # Validate generated JSON
+          jq . "$GITHUB_WORKSPACE/profile.json" > /dev/null
+          jq . "$GITHUB_WORKSPACE/profile-wine.json" > /dev/null
+
+      - name: Package build artifacts
+        run: |
+          if [ "${{ matrix.arch }}" == "x86_64" ]; then
+            OUTPUT_DIR="$HOME/compiled-files-x86_64"
+          else
+            OUTPUT_DIR="$HOME/compiled-files-aarch64"
+          fi
+
+          cd "$OUTPUT_DIR"
+
+          PROTON_WCP="proton-${PROTON_VERSION}-${ARCH_NAME}.wcp"
+          WINE_WCP="proton-wine-${PROTON_VERSION}-${ARCH_NAME}.wcp.xz"
+          echo "PROTON_WCP=$PROTON_WCP" >> "$GITHUB_ENV"
+          echo "WINE_WCP=$WINE_WCP" >> "$GITHUB_ENV"
+
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD > share/wine/build-commit
+
+          cp "$GITHUB_WORKSPACE/prefixPack.txz" .
+          cp "$GITHUB_WORKSPACE/profile.json" .
+          tar -I 'zstd -T0 -19' -cf "$PROTON_WCP" bin lib share prefixPack.txz profile.json
+          mv "$PROTON_WCP" "$GITHUB_WORKSPACE/"
+
+          # Create Wine WCP for WinHub / Winlator CMOD - wcp.xz format
+          cp "$GITHUB_WORKSPACE/profile-wine.json" profile.json
+          tar cJf "$WINE_WCP" bin lib share prefixPack.txz profile.json
+          mv "$WINE_WCP" "$GITHUB_WORKSPACE/"
+
+          ls -lh "$GITHUB_WORKSPACE/$PROTON_WCP" "$GITHUB_WORKSPACE/$WINE_WCP"
+
+      - name: Upload Proton build artifact for ${{ matrix.arch }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: proton-softdenchi-${{ env.ARCH_NAME }}
+          path: ${{ env.PROTON_WCP }}
+          retention-days: 30
+
+      - name: Upload Wine build artifact for ${{ matrix.arch }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: proton-wine-softdenchi-${{ env.ARCH_NAME }}
+          path: ${{ env.WINE_WCP }}
+          retention-days: 30
+
+  release:
+    needs: build
+    if: inputs.create_draft_release == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Prepare release files
+        run: |
+          mkdir -p release
+          find artifacts -name "*.wcp" -exec cp {} release/ \;
+          find artifacts -name "*.wcp.xz" -exec cp {} release/ \;
+          ls -lah release/
+
+      - name: Generate date-based tag
+        id: generate_tag
+        run: |
+          DATE=$(date +%Y%m%d)
+          TAG_NAME="proton-11.0-3-softdenchi-${DATE}-${GITHUB_RUN_NUMBER}"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Generated tag: ${TAG_NAME}"
+
+      - name: Create Draft Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.generate_tag.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: Proton Wine 11.0-3 SoftDenchi (${{ steps.generate_tag.outputs.tag_name }})
+          files: release/*
+          draft: true
+          prerelease: true
+          body: |
+            ## Proton Wine 11.0-3 (SoftDenchi Edition)
+
+            Built from commit: `${{ github.sha }}`
+            Target architecture(s): `${{ inputs.arch }}`
+
+            ### Included SoftDenchi Fixes
+            1. `dlls/crypt32/base64.c`: Implement `CRYPT_STRING_HEX` in `CryptBinaryToStringA`
+            2. `dlls/imagehlp/integrity.c`: Windows-compliant `ImageGetDigestStream` implementation (`UCX.ocx` registration fix)
+            3. `dlls/msi/classes.c`: Per-component 32-bit/64-bit registry view selection in `ACTION_RegisterClassInfo` / `ACTION_UnregisterClassInfo` (`SdMeter.exe` crash fix)
+
+            ### Packages
+            - **GameNative (Proton Type, `.wcp`)**: `proton-11.0-3-softdenchi-<arch>.wcp`
+            - **WinHub / Winlator CMOD (Wine Type, `.wcp.xz`)**: `proton-wine-11.0-3-softdenchi-<arch>.wcp.xz`
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
