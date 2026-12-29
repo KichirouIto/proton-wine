@@ -341,7 +341,7 @@ jobs:
             local entries
             entries=$(tar "$tar_flag" -tf "$archive")
             for req in profile.json prefixPack.txz bin/wine bin/wineserver; do
-              if ! printf '%s\n' "$entries" | grep -qx "$req"; then
+              if ! grep -qx "$req" <<< "$entries"; then
                 echo "ERROR: missing required top-level entry '$req' in $archive" >&2
                 exit 1
               fi
@@ -351,7 +351,7 @@ jobs:
             local bin_listing
             bin_listing=$(tar "$tar_flag" -tvf "$archive" bin/wine bin/wineserver)
             echo "$bin_listing"
-            if ! printf '%s\n' "$bin_listing" | grep -qE '^-rwx.*bin/wineserver$'; then
+            if ! grep -qE '^-rwx.*bin/wineserver$' <<< "$bin_listing"; then
               echo "ERROR: bin/wineserver is not executable in $archive" >&2
               exit 1
             fi
